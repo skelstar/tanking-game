@@ -97,6 +97,8 @@ export interface TankState {
   alive: boolean;
   /** Seconds until the gun can fire again (0 means loaded). */
   reload: number;
+  /** Seconds until a destroyed tank respawns (0 while alive). */
+  respawnTimer: number;
 }
 
 export class Tank {
@@ -316,7 +318,27 @@ export class Tank {
       yaw: this.yaw, pitch: this.pitch, roll: this.roll,
       turretYaw: this.turretYaw, gunPitch: this.gunPitch, speed: this.speed,
       hp: this.hp, alive: this.alive, reload: this.reload,
+      respawnTimer: this.alive ? 0 : Math.max(0, this.respawnTimer),
     };
+  }
+
+  /**
+   * Overwrite this tank with a snapshot state. This is only for client-side mirror worlds, which copy the
+   * server's tanks so the client can raycast against them. The authoritative sim never calls it.
+   */
+  applyState(s: TankState): void {
+    this.yaw = s.yaw;
+    this.pitch = s.pitch;
+    this.roll = s.roll;
+    this.turretYaw = s.turretYaw;
+    this.gunPitch = s.gunPitch;
+    this.speed = s.speed;
+    this.hp = s.hp;
+    this.alive = s.alive;
+    this.reload = s.reload;
+    this.respawnTimer = s.respawnTimer;
+    this.body.setTranslation({ x: s.x, y: s.y, z: s.z }, false);
+    this.body.setRotation(yawQuat(s.yaw), false);
   }
 }
 

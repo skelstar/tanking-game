@@ -12,6 +12,7 @@ import { MEDIUM_TANK, RESPAWN_DELAY } from '../src/sim/tank';
 import { solveLowArc } from '../src/sim/ballistics';
 import type { SimEvent } from '../src/sim/world';
 import { Material, MATERIAL_PROPS, materialAt } from '../src/sim/materials';
+import { PLAYER_SLOTS } from '../src/sim/scenario';
 import { TICK_RATE, WORLD_SIZE } from '../src/sim/constants';
 import type { TankInput } from '../src/sim/input';
 
@@ -76,7 +77,7 @@ assert(JSON.stringify(a.snap) === JSON.stringify(b.snap), 'two runs are bit-iden
 // Both runs stay inside the obstacle-free spawn circle (radius 25 m).
 for (const run of [
   // Circle: the radius at full speed is about 11 m. This spawn point (found by tracing) centres the circle near the origin.
-  { name: 'circling', x: 7.4, z: -3.5, ticks: TICK_RATE * 10, steer: () => 1 },
+  { name: 'circling', x: -4.6, z: 4.9, ticks: TICK_RATE * 10, steer: () => 1 },
   // Zigzag: flip steering every 1/3 s while driving up the middle.
   { name: 'zigzag', x: 0, z: -20, ticks: TICK_RATE * 3, steer: (i: number) => (Math.floor(i / 20) % 2 ? 1 : -1) },
 ]) {
@@ -164,6 +165,9 @@ for (const run of [
     assert(pct > lo && pct < hi, `${MATERIAL_PROPS[mat].name} covers a sane share of the map (${pct.toFixed(1)}%)`);
   }
   assert(obstacles.every((o) => materialAt(terrain, o.x, o.z) !== Material.Road), 'no obstacle stands on a road');
+  const slotGround = PLAYER_SLOTS.map(([x, z]) => materialAt(terrain, x, z));
+  assert(slotGround.every((m) => m === Material.Grass || m === Material.Road),
+    `players spawn on firm ground (${slotGround.map((m) => MATERIAL_PROPS[m].name).join(', ')})`);
 
   // The perimeter walls are 400 m long. The search stays 20 m inside them, so leave them out of the clearance check.
   const interior = obstacles.filter((o) => o.kind === 'rock' || Math.max(o.hx, o.hz) < 100);

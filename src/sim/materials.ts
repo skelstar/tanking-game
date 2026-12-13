@@ -42,6 +42,8 @@ const MUD_MAX_ABOVE_WATER = 5; // mud only collects in low ground
 const SAND_WAVELENGTH = 60;
 const SAND_THRESHOLD = 0.85;
 const PATCH_MAX_SLOPE = 0.3; // no mud or sand patches on steep ground
+/** No mud or sand patches within this radius of the origin, so players start on firm ground. */
+const SPAWN_FIRM_RADIUS = 40;
 
 export type Polyline = { x: number; z: number }[];
 
@@ -61,7 +63,8 @@ export function paintMaterials(t: Terrain, seed: number): Polyline[] {
       const i = iz * n + ix;
       const x = ix * t.cell - half, z = iz * t.cell - half, h = t.heights[i];
       const g = gradientAt(t, x, z);
-      const gentle = Math.sqrt(g.x * g.x + g.z * g.z) < PATCH_MAX_SLOPE;
+      // "Patchable": gentle ground outside the spawn area.
+      const gentle = Math.sqrt(g.x * g.x + g.z * g.z) < PATCH_MAX_SLOPE && x * x + z * z > SPAWN_FIRM_RADIUS * SPAWN_FIRM_RADIUS;
       let mat: Material = Material.Grass;
       if (gentle && valueNoise(seed ^ 0x51ed27, x / SAND_WAVELENGTH, z / SAND_WAVELENGTH) > SAND_THRESHOLD) mat = Material.Sand;
       if (gentle && h < w + MUD_MAX_ABOVE_WATER && valueNoise(seed ^ 0x3c6ef3, x / MUD_WAVELENGTH, z / MUD_WAVELENGTH) > MUD_THRESHOLD) mat = Material.Mud;
