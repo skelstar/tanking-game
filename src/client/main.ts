@@ -1,5 +1,6 @@
 import { DT } from '../sim/constants';
 import { lerpAngle } from '../sim/math';
+import { MATERIAL_PROPS, materialAt } from '../sim/materials';
 import type { TankState } from '../sim/tank';
 import { Sim, type SimSnapshot } from '../sim/world';
 import { PlayerInput } from './input';
@@ -49,8 +50,9 @@ async function main() {
     fpsTime += frameDt;
     if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
     const me = tanks.find((t) => t.id === player.id)!;
+    const surface = MATERIAL_PROPS[materialAt(sim.map.terrain, me.x, me.z)].name;
     hud.textContent =
-      `speed ${(me.speed * 3.6).toFixed(0).padStart(3)} km/h   pos ${me.x.toFixed(0)}, ${me.z.toFixed(0)}   ${fps} fps   tick ${curr.tick}\n` +
+      `speed ${(me.speed * 3.6).toFixed(0).padStart(3)} km/h   ${surface.padEnd(13)}   pos ${me.x.toFixed(0)}, ${me.z.toFixed(0)}   ${fps} fps   tick ${curr.tick}\n` +
       (input.pointerLocked
         ? 'WASD / arrows: drive   mouse: aim turret   C: recenter camera   Esc: release mouse'
         : 'Click to capture the mouse   WASD / arrows: drive');

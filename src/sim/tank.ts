@@ -3,6 +3,7 @@ import { DT, TANK_QUERY_GROUPS } from './constants';
 import type { TankInput } from './input';
 import { approach, clamp, wrapAngle } from './math';
 import { gradientAt, heightAt, type Terrain } from './terrain';
+import { MATERIAL_PROPS, materialAt } from './materials';
 
 type Rapier = typeof RAPIER_NS;
 
@@ -16,7 +17,7 @@ const RIDE_HEIGHT = 0.05;
 /** Tuning for one tank type. More types (fast and fragile, heavy, artillery) come later. */
 export interface TankSpec {
   halfExtents: { x: number; y: number; z: number }; // hull collider, metres
-  maxForwardSpeed: number; // m/s
+  maxForwardSpeed: number; // m/s on grass. Surface materials scale it.
   maxReverseSpeed: number; // m/s
   acceleration: number; // m/s²
   braking: number; // m/s², used when throttle opposes motion or is released
@@ -30,8 +31,8 @@ export interface TankSpec {
 
 export const MEDIUM_TANK: TankSpec = {
   halfExtents: { x: 1.6, y: 0.6, z: 3.0 },
-  maxForwardSpeed: 12,
-  maxReverseSpeed: 5,
+  maxForwardSpeed: 35 / 3.6, // 35 km/h
+  maxReverseSpeed: 15 / 3.6, // 15 km/h
   acceleration: 8,
   braking: 14,
   turnRate: 1.4,
@@ -107,19 +108,23 @@ export class Tank {
     const s = this.spec;
     const p = this.body.translation();
 
+    // Surface under the tank: scales top speed, acceleration, braking and turning.
+    const surface = MATERIAL_PROPS[materialAt(this.terrain, p.x, p.z)];
+
     // Throttle: accelerate toward the target speed. Brake harder when reversing direction.
-    let target = input.throttle >= 0 ? input.throttle * s.maxForwardSpeed : input.throttle * s.maxReverseSpeed;
+    let target = (input.throttle >= 0 ? input.throttle * s.maxForwardSpeed : input.throttle * s.maxReverseSpeed) * surface.speed;
     // Climbing slows the tank in proportion to the uphill grade along the direction of travel.
     const g0 = gradientAt(this.terrain, p.x, p.z);
     const gradeAhead = (g0.x * Math.sin(this.yaw) + g0.z * Math.cos(this.yaw)) * Math.sign(target);
     if (gradeAhead > 0) target *= 1 - s.climbSlowdown * clamp(gradeAhead / this.tanMaxSlope, 0, 1);
     const opposing = target === 0 || Math.sign(target) !== Math.sign(this.speed);
-    const rate = opposing && this.speed !== 0 ? s.braking : s.acceleration;
+    const rate = (opposing && this.speed !== 0 ? s.braking : s.acceleration) * surface.traction;
     this.speed = approach(this.speed, target, rate * DT);
 
     // Steering: the tank turns a bit slower at top speed. It can pivot in place.
     const speedFrac = Math.abs(this.speed) / s.maxForwardSpeed;
-    const turn = input.steer * s.turnRate * (1 - 0.35 * speedFrac);
+    const grip = Math.min(1, 0.6 + 0.4 * surface.traction); // slippery ground turns slower
+    const turn = input.steer * s.turnRate * grip * (1 - 0.35 * Math.min(1, speedFrac));
     // Steering is reversed when driving backwards, as in a car, which feels natural in third person.
     const newYaw = wrapAngle(this.yaw + turn * (this.speed < -0.1 ? -1 : 1) * DT);
     if (newYaw !== this.yaw && !this.rotationBlocked(newYaw)) this.yaw = newYaw;

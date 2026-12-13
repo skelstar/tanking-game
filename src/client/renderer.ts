@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { MapDef } from '../sim/map';
 import { gradientAt, heightAt, type Terrain } from '../sim/terrain';
+import { Material } from '../sim/materials';
 import type { TankState } from '../sim/tank';
 
 const CAM_DISTANCE = 14;
@@ -60,6 +61,16 @@ export class GameRenderer {
     );
     ground.receiveShadow = true;
     this.scene.add(ground);
+
+    // Lakes: one flat translucent sheet at the water level. Terrain above it hides it.
+    const water = new THREE.Mesh(
+      new THREE.PlaneGeometry(map.size, map.size),
+      new THREE.MeshLambertMaterial({ color: 0x3f7fae, transparent: true, opacity: 0.72, depthWrite: false }),
+    );
+    water.rotation.x = -Math.PI / 2;
+    water.position.y = map.terrain.waterLevel;
+    water.renderOrder = 1;
+    this.scene.add(water);
 
     const boxMat = new THREE.MeshLambertMaterial({ color: 0xb8a58a });
     const wallMat = new THREE.MeshLambertMaterial({ color: 0x7d7a74 });
@@ -186,6 +197,12 @@ function terrainGeometry(t: Terrain): THREE.BufferGeometry {
   const colors = new Float32Array(n * n * 3);
   const low = new THREE.Color(0x5b7d3f), high = new THREE.Color(0xa3a56a);
   const dirt = new THREE.Color(0x8a7650), rock = new THREE.Color(0x7c7c78);
+  const surfaceColor: Partial<Record<Material, THREE.Color>> = {
+    [Material.Road]: new THREE.Color(0x77705f),
+    [Material.Mud]: new THREE.Color(0x4f3d29),
+    [Material.Sand]: new THREE.Color(0xd2c08a),
+    [Material.Water]: new THREE.Color(0x6b6248), // lake bed
+  };
   const maxSteep = Math.tan((35 * Math.PI) / 180);
   let minH = Infinity, maxH = -Infinity;
   for (const h of t.heights) { minH = Math.min(minH, h); maxH = Math.max(maxH, h); }
@@ -203,6 +220,8 @@ function terrainGeometry(t: Terrain): THREE.BufferGeometry {
       const g = gradientAt(t, x, z);
       const slope = Math.hypot(g.x, g.z);
       if (slope > maxSteep * 0.7) c.lerp(dirt, THREE.MathUtils.clamp((slope / maxSteep - 0.7) / 0.3, 0, 1));
+      const surface = surfaceColor[t.materials[i] as Material];
+      if (surface) c.copy(surface).offsetHSL(0, 0, jitter * 0.04);
       if (slope > maxSteep) c.copy(rock);
       colors.set([c.r, c.g, c.b], i * 3);
     }

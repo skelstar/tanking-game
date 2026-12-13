@@ -1,6 +1,7 @@
 import { createRng } from './rng';
 import { WORLD_SIZE } from './constants';
 import { generateTerrain, heightAt, type Terrain } from './terrain';
+import { Material, materialAt, paintMaterials, type Polyline } from './materials';
 
 /** Obstacles are positioned by their centre (x, y, z). Bases are sunk into the terrain so no gaps show. */
 export type Obstacle =
@@ -11,6 +12,8 @@ export interface MapDef {
   seed: number;
   size: number;
   terrain: Terrain;
+  /** Road centrelines. The road surface itself is in terrain.materials. */
+  roads: Polyline[];
   obstacles: Obstacle[];
 }
 
@@ -25,6 +28,7 @@ const MAX_FOOTPRINT_DROP = 3;
  */
 export function generateMap(seed: number): MapDef {
   const terrain = generateTerrain(seed, WORLD_SIZE);
+  const roads = paintMaterials(terrain, seed);
   const rng = createRng(seed);
   const half = WORLD_SIZE / 2;
   const obstacles: Obstacle[] = [];
@@ -47,15 +51,18 @@ export function generateMap(seed: number): MapDef {
     }
   };
 
-  /** Min and max ground height over footprint points given as offsets from (x, z). */
+  /** Min and max ground height over footprint points given as offsets from (x, z), and the materials there. */
   const footprint = (x: number, z: number, pts: [number, number][]) => {
-    let lo = Infinity, hi = -Infinity;
+    let lo = Infinity, hi = -Infinity, road = false, water = false;
     for (const [dx, dz] of pts) {
       const h = heightAt(terrain, x + dx, z + dz);
       lo = Math.min(lo, h);
       hi = Math.max(hi, h);
+      const mat = materialAt(terrain, x + dx, z + dz);
+      road ||= mat === Material.Road;
+      water ||= mat === Material.Water;
     }
-    return { lo, hi };
+    return { lo, hi, road, water };
   };
 
   // Buildings and walls. A placement on ground that's too uneven is retried.
@@ -67,11 +74,18 @@ export function generateMap(seed: number): MapDef {
     const height = rng.range(1.5, 6); // above the highest ground point
     const hz = long ? rng.range(0.5, 1) : rng.range(2, 6);
     const c = Math.cos(yaw), s = Math.sin(yaw);
-    // Footprint corners and centre, rotated by yaw (the same rotation as a Y-axis quaternion).
-    const pts: [number, number][] = [[0, 0]];
-    for (const [ax, az] of [[hx, hz], [-hx, hz], [hx, -hz], [-hx, -hz]]) pts.push([ax * c + az * s, -ax * s + az * c]);
-    const { lo, hi } = footprint(x, z, pts);
-    if (hi - lo > MAX_FOOTPRINT_DROP) continue;
+    // Footprint sample grid (at most 2.5 m apart, narrower than a road), rotated by yaw
+    // using the same rotation as a Y-axis quaternion.
+    const pts: [number, number][] = [];
+    const nu = Math.ceil((2 * hx) / 2.5), nv = Math.ceil((2 * hz) / 2.5);
+    for (let iu = 0; iu <= nu; iu++) {
+      for (let iv = 0; iv <= nv; iv++) {
+        const ax = -hx + (2 * hx * iu) / nu, az = -hz + (2 * hz * iv) / nv;
+        pts.push([ax * c + az * s, -ax * s + az * c]);
+      }
+    }
+    const { lo, hi, road, water } = footprint(x, z, pts);
+    if (hi - lo > MAX_FOOTPRINT_DROP || road || water) continue;
     const base = lo - SINK, top = hi + height;
     obstacles.push({ kind: 'box', x, y: (base + top) / 2, z, yaw, hx, hy: (top - base) / 2, hz });
     placed++;
@@ -82,14 +96,14 @@ export function generateMap(seed: number): MapDef {
     const { x, z } = pickXZ();
     const radius = rng.range(1, 4);
     const height = rng.range(0.8, 3);
-    const { lo, hi } = footprint(x, z, [[0, 0], [radius, 0], [-radius, 0], [0, radius], [0, -radius]]);
-    if (hi - lo > MAX_FOOTPRINT_DROP) continue;
+    const { lo, hi, road } = footprint(x, z, [[0, 0], [radius, 0], [-radius, 0], [0, radius], [0, -radius]]);
+    if (hi - lo > MAX_FOOTPRINT_DROP || road) continue;
     const base = lo - SINK, top = hi + height;
     obstacles.push({ kind: 'rock', x, y: (base + top) / 2, z, radius, hy: (top - base) / 2 });
     placed++;
   }
 
-  return { seed, size: WORLD_SIZE, terrain, obstacles };
+  return { seed, size: WORLD_SIZE, terrain, roads, obstacles };
 }
 
 /** Ground height at a world position. Tanks follow this height directly instead of resting on a collider. */

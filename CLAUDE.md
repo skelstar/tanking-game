@@ -6,7 +6,8 @@ Stack: TypeScript, Vite, Three.js (render), Rapier `@dimforge/rapier3d-compat` (
 ## Layout
 - `src/sim/`: the simulation. It is shared by the client now and the server later.
   - `terrain.ts` generates the seeded heightmap (257×257 samples over 400 m) and provides `heightAt` and `gradientAt`.
-  - `map.ts` holds the terrain plus obstacles, all generated from one seed.
+  - `materials.ts` holds the surface types (grass, road, mud, sand, shallow water) with speed and traction multipliers, and the painter that lays out roads and patches.
+  - `map.ts` holds the terrain, materials, roads and obstacles, all generated from one seed.
 - `src/client/`: browser only. It holds rendering (Three.js), input, HUD and the game loop.
 - `scripts/`: headless Node scripts, such as `sim-smoke.ts`.
 
@@ -17,7 +18,7 @@ Stack: TypeScript, Vite, Three.js (render), Rapier `@dimforge/rapier3d-compat` (
 4. The client renders by interpolating between the previous and current sim snapshots (`TankState`). It never mutates sim state.
 5. Tanks are kinematic, upright bodies. They do not use a vehicle simulation. The Rapier character controller handles **horizontal** obstacle collisions only. Height, pitch and roll come from the heightmap (`heightAt()` in `src/sim/terrain.ts`). The hull collider rides above the ground and must never touch it: a box sliding on the ground snags and stalls the tank. Tank movement queries use `TANK_QUERY_GROUPS`, which skips the terrain collider.
 6. Graphics stay low-poly: boxes, cylinders, flat colours.
-7. **Terrain generation uses no transcendental functions** (`Math.sin`, `exp`, `pow` and so on). It uses only integer hashing and basic arithmetic, so browser and Node produce bit-identical heights from the same seed. The Rapier heightfield collider exists for shells and raycasts, and the smoke test checks it lines up with `heightAt()`.
+7. **Terrain and material generation use no transcendental functions** (`Math.sin`, `exp`, `pow` and so on). It uses only integer hashing and basic arithmetic, so browser and Node produce bit-identical heights from the same seed. The Rapier heightfield collider exists for shells and raycasts, and the smoke test checks it lines up with `heightAt()`.
 
 ## Conventions
 - World units are metres and Y is up. Yaw 0 faces +Z, and positive yaw turns left (counter-clockwise seen from above).

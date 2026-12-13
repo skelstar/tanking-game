@@ -18,6 +18,10 @@ export interface Terrain {
   cell: number;
   /** Row-major heights: index = iz * (cells + 1) + ix, at world (ix*cell - size/2, iz*cell - size/2). */
   heights: Float32Array;
+  /** Surface material per sample, in the same layout as heights. See materials.ts. */
+  materials: Uint8Array;
+  /** Height of the lake surface. Ground below it is shallow water. */
+  waterLevel: number;
 }
 
 // Terrain shape tuning.
@@ -28,6 +32,10 @@ const HILLINESS_WAVELENGTH = 260; // a slow mask that mixes flat plains with hil
 const SPAWN_FLAT_RADIUS = 30; // fully flat within this radius of the origin
 const SPAWN_BLEND_RADIUS = 55; // blends back to natural terrain by this radius
 const EDGE_TAPER = 30; // metres from the edge over which the terrain flattens to height 0
+const SPAWN_MIN_PERCENTILE = 0.3;
+const WATER_FRACTION = 0.08; // about this share of the map ends up under water
+/** Lake beds are raised so water is never deeper than this. All water can be waded through. */
+export const WATER_DEPTH = 0.7;
 
 export function generateTerrain(seed: number, size: number, cells = TERRAIN_CELLS): Terrain {
   const n = cells + 1;
@@ -35,15 +43,24 @@ export function generateTerrain(seed: number, size: number, cells = TERRAIN_CELL
   const half = size / 2;
   const heights = new Float32Array(n * n);
   const s = seed | 0;
-  const spawnHeight = rawHeight(s, 0, 0);
 
+  // Pass 1: raw fractal heights.
+  for (let iz = 0; iz < n; iz++) {
+    for (let ix = 0; ix < n; ix++) heights[iz * n + ix] = rawHeight(s, ix * cell - half, iz * cell - half);
+  }
+
+  // The spawn plateau sits at its natural height, but never below SPAWN_MIN_PERCENTILE of the map,
+  // so spawn is never at the bottom of a valley that should be a lake.
+  // Typed-array sort is numeric and deterministic, so percentiles match on every machine.
+  const spawnHeight = Math.max(rawHeight(s, 0, 0), percentile(heights, SPAWN_MIN_PERCENTILE));
+
+  // Pass 2: flatten the spawn area and taper the edges.
   for (let iz = 0; iz < n; iz++) {
     for (let ix = 0; ix < n; ix++) {
       const x = ix * cell - half;
       const z = iz * cell - half;
-      let h = rawHeight(s, x, z);
+      let h = heights[iz * n + ix];
 
-      // Flatten a spawn area around the origin.
       const d = Math.sqrt(x * x + z * z);
       const spawnT = smoothstep((d - SPAWN_FLAT_RADIUS) / (SPAWN_BLEND_RADIUS - SPAWN_FLAT_RADIUS));
       h = spawnHeight + (h - spawnHeight) * spawnT;
@@ -55,7 +72,25 @@ export function generateTerrain(seed: number, size: number, cells = TERRAIN_CELL
       heights[iz * n + ix] = h;
     }
   }
-  return { cells, size, cell, heights };
+
+  // Lakes: the lowest WATER_FRACTION of the map, kept below spawn and the walls (height 0).
+  const waterLevel = Math.min(percentile(heights, WATER_FRACTION), spawnHeight - 2, -1.5);
+  const bed = waterLevel - WATER_DEPTH;
+  for (let i = 0; i < heights.length; i++) if (heights[i] < bed) heights[i] = bed;
+
+  return { cells, size, cell, heights, materials: new Uint8Array(n * n), waterLevel };
+}
+
+function percentile(values: Float32Array, fraction: number): number {
+  const sorted = Float32Array.from(values).sort();
+  return sorted[Math.floor((sorted.length - 1) * fraction)];
+}
+
+/** Index of the sample nearest to a world position (clamped to the terrain). */
+export function nearestSample(t: Terrain, x: number, z: number): number {
+  const ix = Math.round(clampGrid((x + t.size / 2) / t.cell, t.cells));
+  const iz = Math.round(clampGrid((z + t.size / 2) / t.cell, t.cells));
+  return iz * (t.cells + 1) + ix;
 }
 
 /** Ground height at a world position, bilinearly interpolated. Clamps outside the terrain. */
@@ -97,8 +132,8 @@ function rawHeight(seed: number, x: number, z: number): number {
   return h * hilliness;
 }
 
-/** 2D value noise in [0, 1] with smooth interpolation. */
-function valueNoise(seed: number, x: number, z: number): number {
+/** 2D value noise in [0, 1] with smooth interpolation. Coordinates are in lattice units. */
+export function valueNoise(seed: number, x: number, z: number): number {
   const x0 = Math.floor(x), z0 = Math.floor(z);
   const tx = smooth(x - x0), tz = smooth(z - z0);
   const v00 = hash2(seed, x0, z0), v10 = hash2(seed, x0 + 1, z0);
