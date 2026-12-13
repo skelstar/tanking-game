@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { MapDef } from '../sim/map';
+import { gradientAt, heightAt, type Terrain } from '../sim/terrain';
 import type { TankState } from '../sim/tank';
 
 const CAM_DISTANCE = 14;
@@ -11,8 +12,10 @@ export class GameRenderer {
   readonly camera = new THREE.PerspectiveCamera(65, 1, 0.1, 1000);
   private readonly sun: THREE.DirectionalLight;
   private readonly tankMeshes = new Map<number, TankMesh>();
+  private readonly terrain: Terrain;
 
   constructor(container: HTMLElement, map: MapDef) {
+    this.terrain = map.terrain;
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
@@ -52,10 +55,9 @@ export class GameRenderer {
 
   private buildMap(map: MapDef): void {
     const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(map.size, map.size),
-      new THREE.MeshLambertMaterial({ map: checkerTexture(map.size / 8) }),
+      terrainGeometry(map.terrain),
+      new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }),
     );
-    ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
     this.scene.add(ground);
 
@@ -72,11 +74,11 @@ export class GameRenderer {
         m = new THREE.Mesh(boxGeo, isPerimeter ? wallMat : boxMat);
         m.scale.set(o.hx * 2, o.hy * 2, o.hz * 2);
         m.rotation.y = o.yaw;
-        m.position.set(o.x, o.hy, o.z);
+        m.position.set(o.x, o.y, o.z);
       } else {
         m = new THREE.Mesh(rockGeo, rockMat);
         m.scale.set(o.radius, o.hy * 2, o.radius);
-        m.position.set(o.x, o.hy, o.z);
+        m.position.set(o.x, o.y, o.z);
       }
       m.castShadow = m.receiveShadow = true;
       this.scene.add(m);
@@ -113,12 +115,14 @@ export class GameRenderer {
         -Math.cos(camYaw) * cp * CAM_DISTANCE,
       );
       this.camera.position.copy(look).add(offset);
-      this.camera.position.y = Math.max(this.camera.position.y, 0.5);
+      // Keep the camera above the terrain (hills behind the tank would otherwise swallow it).
+      const groundY = heightAt(this.terrain, this.camera.position.x, this.camera.position.z);
+      this.camera.position.y = Math.max(this.camera.position.y, groundY + 1.2);
       this.camera.lookAt(look);
 
       // Keep the shadow frustum centred on the player.
-      this.sun.position.set(target.x + 40, 80, target.z + 25);
-      this.sun.target.position.set(target.x, 0, target.z);
+      this.sun.position.set(target.x + 40, target.y + 80, target.z + 25);
+      this.sun.target.position.set(target.x, target.y, target.z);
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -127,6 +131,8 @@ export class GameRenderer {
 
 class TankMesh {
   readonly root = new THREE.Group();
+  /** Pitch and roll are applied after yaw, so the hull tilts with the ground in its own frame. */
+  private readonly tilt = new THREE.Group();
   private readonly turret = new THREE.Group();
 
   constructor(color: number) {
@@ -153,7 +159,8 @@ class TankMesh {
     this.turret.add(turretBase, barrel);
     this.turret.position.y = 0.55;
 
-    this.root.add(hull, glacis, trackL, trackR, this.turret);
+    this.tilt.add(hull, glacis, trackL, trackR, this.turret);
+    this.root.add(this.tilt);
     this.root.traverse((o) => {
       if (o instanceof THREE.Mesh) o.castShadow = o.receiveShadow = true;
     });
@@ -162,24 +169,60 @@ class TankMesh {
   update(s: TankState): void {
     this.root.position.set(s.x, s.y, s.z);
     this.root.rotation.y = s.yaw;
+    // Three.js: +X rotation dips +Z (the nose) down, and +Z rotation lifts +X (the left side).
+    this.tilt.rotation.set(-s.pitch, 0, s.roll, 'YXZ');
     this.turret.rotation.y = s.turretYaw;
   }
 }
 
-function checkerTexture(repeat: number): THREE.Texture {
-  const c = document.createElement('canvas');
-  c.width = c.height = 64;
-  const g = c.getContext('2d')!;
-  g.fillStyle = '#6f8f4e';
-  g.fillRect(0, 0, 64, 64);
-  g.fillStyle = '#668748';
-  g.fillRect(0, 0, 32, 32);
-  g.fillRect(32, 32, 32, 32);
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(repeat, repeat);
-  tex.magFilter = THREE.NearestFilter;
-  tex.anisotropy = 8;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
+/**
+ * Terrain mesh from the shared heightmap. It is built in world coordinates, with vertex (ix, iz) at
+ * terrain sample (ix, iz). Colours: grass by height, with grey rock on slopes too steep to climb.
+ */
+function terrainGeometry(t: Terrain): THREE.BufferGeometry {
+  const n = t.cells + 1;
+  const half = t.size / 2;
+  const positions = new Float32Array(n * n * 3);
+  const colors = new Float32Array(n * n * 3);
+  const low = new THREE.Color(0x5b7d3f), high = new THREE.Color(0xa3a56a);
+  const dirt = new THREE.Color(0x8a7650), rock = new THREE.Color(0x7c7c78);
+  const maxSteep = Math.tan((35 * Math.PI) / 180);
+  let minH = Infinity, maxH = -Infinity;
+  for (const h of t.heights) { minH = Math.min(minH, h); maxH = Math.max(maxH, h); }
+  const c = new THREE.Color();
+
+  for (let iz = 0; iz < n; iz++) {
+    for (let ix = 0; ix < n; ix++) {
+      const i = iz * n + ix;
+      const x = ix * t.cell - half, z = iz * t.cell - half, y = t.heights[i];
+      positions.set([x, y, z], i * 3);
+
+      // Small deterministic jitter breaks up the colour banding without needing a texture.
+      const jitter = (((ix * 73856093) ^ (iz * 19349663)) & 255) / 255 - 0.5;
+      c.copy(low).lerp(high, THREE.MathUtils.clamp((y - minH) / (maxH - minH || 1) + jitter * 0.08, 0, 1));
+      const g = gradientAt(t, x, z);
+      const slope = Math.hypot(g.x, g.z);
+      if (slope > maxSteep * 0.7) c.lerp(dirt, THREE.MathUtils.clamp((slope / maxSteep - 0.7) / 0.3, 0, 1));
+      if (slope > maxSteep) c.copy(rock);
+      colors.set([c.r, c.g, c.b], i * 3);
+    }
+  }
+
+  const indices = new Uint32Array(t.cells * t.cells * 6);
+  let k = 0;
+  for (let iz = 0; iz < t.cells; iz++) {
+    for (let ix = 0; ix < t.cells; ix++) {
+      const a = iz * n + ix, b = a + 1, d = a + n, e = d + 1;
+      // Counter-clockwise when seen from above (+Y), so the faces point up.
+      indices.set([a, d, b, b, d, e], k);
+      k += 6;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  geo.computeVertexNormals();
+  return geo;
 }

@@ -5,7 +5,10 @@
  *  - Determinism: two runs with the same seed and inputs give identical snapshots.
  *  - Perimeter walls hold the tank in.
  */
+import RAPIER from '@dimforge/rapier3d-compat';
 import { Sim } from '../src/sim/world';
+import { gradientAt, heightAt } from '../src/sim/terrain';
+import { MEDIUM_TANK } from '../src/sim/tank';
 import { TICK_RATE, WORLD_SIZE } from '../src/sim/constants';
 import type { TankInput } from '../src/sim/input';
 
@@ -45,7 +48,11 @@ console.log('player tank after 10s:', t);
 
 assert(Object.values(t).every(Number.isFinite), 'no NaN/Infinity in tank state');
 assert(Math.hypot(t.x, t.z) > 20, 'tank moved a meaningful distance');
-assert(Math.abs(t.y - 0.65) < 0.2, `tank stays on the ground (y=${t.y.toFixed(3)})`);
+{
+  const g = heightAt((await Sim.create(SEED)).map.terrain, t.x, t.z);
+  const above = t.y - g - MEDIUM_TANK.halfExtents.y;
+  assert(above > 0 && above < 1.5, `tank follows the terrain (hull ${above.toFixed(2)} m above ground at h=${g.toFixed(1)})`);
+}
 assert(Math.abs(idle.x - 10) < 1e-3 && Math.abs(idle.z) < 1e-3, 'idle tank did not move');
 assert(JSON.stringify(a.snap) === JSON.stringify(b.snap), 'two runs are bit-identical (deterministic)');
 
@@ -80,6 +87,59 @@ for (const run of [
   }
   assert(maxR < 25, `${run.name}: stayed in the clear spawn area (max r=${maxR.toFixed(1)})`);
   assert(worstDrop < 0.01, `${run.name}: no speed stalls at full throttle (worst drop ${worstDrop.toFixed(3)} m/s)`);
+  sim.dispose();
+}
+
+// The Rapier heightfield collider (used later by shells and raycasts) must line up with heightAt().
+{
+  const sim = await Sim.create(SEED);
+  let worst = 0, hits = 0;
+  for (const [x, z] of [[37.3, -81.1], [-120.5, 66.2], [150.2, 149.9], [-10.2, 140.7], [88.8, 12.3], [-170.1, -60.6]]) {
+    // Shoot rays down from high above, hitting only the terrain collider.
+    const ray = new RAPIER.Ray({ x, y: 200, z }, { x: 0, y: -1, z: 0 });
+    const hit = sim.world.castRay(ray, 500, true, undefined, undefined, undefined, undefined, (c) => c.shape.type === RAPIER.ShapeType.HeightField);
+    if (!hit) continue;
+    hits++;
+    worst = Math.max(worst, Math.abs(200 - hit.timeOfImpact - heightAt(sim.map.terrain, x, z)));
+  }
+  assert(hits === 6, `all terrain raycasts hit (${hits}/6)`);
+  assert(worst < 0.1, `heightfield collider matches heightAt() (worst ${worst.toFixed(3)} m)`);
+  sim.dispose();
+}
+
+// Steep slopes: find terrain steeper than the tank can climb, and drive straight up at it.
+{
+  const sim = await Sim.create(SEED);
+  const terrain = sim.map.terrain;
+  const tanMax = Math.tan((MEDIUM_TANK.maxSlopeDeg * Math.PI) / 180);
+  const slopeAt = (x: number, z: number) => { const g = gradientAt(terrain, x, z); return Math.hypot(g.x, g.z); };
+
+  // The steepest sample point on a 2 m grid.
+  let best = { x: 0, z: 0, s: 0 };
+  for (let x = -170; x <= 170; x += 2) for (let z = -170; z <= 170; z += 2) {
+    const sl = slopeAt(x, z);
+    if (sl > best.s) best = { x, z, s: sl };
+  }
+  assert(best.s > tanMax, `map has unclimbable slopes (steepest ${(Math.atan(best.s) * 180 / Math.PI).toFixed(1)}°)`);
+
+  // Walk downhill from it to gentle ground, then spawn there facing uphill.
+  let x = best.x, z = best.z;
+  for (let i = 0; i < 200 && slopeAt(x, z) > tanMax * 0.5; i++) {
+    const g = gradientAt(terrain, x, z), l = Math.hypot(g.x, g.z);
+    x -= g.x / l; z -= g.z / l;
+  }
+  const g = gradientAt(terrain, best.x, best.z);
+  const tank = sim.spawnTank(x, z, Math.atan2(g.x, g.z));
+  let worstSlope = 0;
+  for (let i = 0; i < TICK_RATE * 8; i++) {
+    sim.step(new Map([[tank.id, { throttle: 1, steer: 0, aimYaw: tank.yaw }]]));
+    const s = tank.state();
+    worstSlope = Math.max(worstSlope, slopeAt(s.x, s.z));
+  }
+  const s = tank.state();
+  assert(Object.values(s).every(Number.isFinite), 'slope test: no NaN');
+  assert(worstSlope < tanMax * 1.15,
+    `tank can't climb past the slope limit (steepest ground reached ${(Math.atan(worstSlope) * 180 / Math.PI).toFixed(1)}°, limit ${MEDIUM_TANK.maxSlopeDeg}°)`);
   sim.dispose();
 }
 

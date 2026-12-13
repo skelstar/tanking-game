@@ -71,6 +71,8 @@ function interpolate(a: SimSnapshot, b: SimSnapshot, t: number): TankState[] {
       y: p.y + (s.y - p.y) * t,
       z: p.z + (s.z - p.z) * t,
       yaw: lerpAngle(p.yaw, s.yaw, t),
+      pitch: p.pitch + (s.pitch - p.pitch) * t,
+      roll: p.roll + (s.roll - p.roll) * t,
       turretYaw: lerpAngle(p.turretYaw, s.turretYaw, t),
       speed: p.speed + (s.speed - p.speed) * t,
     };
