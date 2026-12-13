@@ -1,5 +1,6 @@
 import { DT } from '../sim/constants';
 import { lerpAngle } from '../sim/math';
+import { MATERIAL_PROPS, materialAt } from '../sim/materials';
 import type { TankState } from '../sim/tank';
 import { Sim, type SimSnapshot } from '../sim/world';
 import { PlayerInput } from './input';
@@ -49,8 +50,9 @@ async function main() {
     fpsTime += frameDt;
     if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
     const me = tanks.find((t) => t.id === player.id)!;
+    const surface = MATERIAL_PROPS[materialAt(sim.map.terrain, me.x, me.z)].name;
     hud.textContent =
-      `speed ${(me.speed * 3.6).toFixed(0).padStart(3)} km/h   pos ${me.x.toFixed(0)}, ${me.z.toFixed(0)}   ${fps} fps   tick ${curr.tick}\n` +
+      `speed ${(me.speed * 3.6).toFixed(0).padStart(3)} km/h   ${surface.padEnd(13)}   pos ${me.x.toFixed(0)}, ${me.z.toFixed(0)}   ${fps} fps   tick ${curr.tick}\n` +
       (input.pointerLocked
         ? 'WASD / arrows: drive   mouse: aim turret   C: recenter camera   Esc: release mouse'
         : 'Click to capture the mouse   WASD / arrows: drive');
@@ -71,6 +73,8 @@ function interpolate(a: SimSnapshot, b: SimSnapshot, t: number): TankState[] {
       y: p.y + (s.y - p.y) * t,
       z: p.z + (s.z - p.z) * t,
       yaw: lerpAngle(p.yaw, s.yaw, t),
+      pitch: p.pitch + (s.pitch - p.pitch) * t,
+      roll: p.roll + (s.roll - p.roll) * t,
       turretYaw: lerpAngle(p.turretYaw, s.turretYaw, t),
       speed: p.speed + (s.speed - p.speed) * t,
     };

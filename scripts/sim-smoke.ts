@@ -5,7 +5,11 @@
  *  - Determinism: two runs with the same seed and inputs give identical snapshots.
  *  - Perimeter walls hold the tank in.
  */
+import RAPIER from '@dimforge/rapier3d-compat';
 import { Sim } from '../src/sim/world';
+import { gradientAt, heightAt } from '../src/sim/terrain';
+import { MEDIUM_TANK } from '../src/sim/tank';
+import { Material, MATERIAL_PROPS, materialAt } from '../src/sim/materials';
 import { TICK_RATE, WORLD_SIZE } from '../src/sim/constants';
 import type { TankInput } from '../src/sim/input';
 
@@ -45,7 +49,11 @@ console.log('player tank after 10s:', t);
 
 assert(Object.values(t).every(Number.isFinite), 'no NaN/Infinity in tank state');
 assert(Math.hypot(t.x, t.z) > 20, 'tank moved a meaningful distance');
-assert(Math.abs(t.y - 0.65) < 0.2, `tank stays on the ground (y=${t.y.toFixed(3)})`);
+{
+  const g = heightAt((await Sim.create(SEED)).map.terrain, t.x, t.z);
+  const above = t.y - g - MEDIUM_TANK.halfExtents.y;
+  assert(above > 0 && above < 1.5, `tank follows the terrain (hull ${above.toFixed(2)} m above ground at h=${g.toFixed(1)})`);
+}
 assert(Math.abs(idle.x - 10) < 1e-3 && Math.abs(idle.z) < 1e-3, 'idle tank did not move');
 assert(JSON.stringify(a.snap) === JSON.stringify(b.snap), 'two runs are bit-identical (deterministic)');
 
@@ -63,8 +71,8 @@ assert(JSON.stringify(a.snap) === JSON.stringify(b.snap), 'two runs are bit-iden
 // Regression: steering at full throttle on open ground must not stall (the hull used to snag on the ground).
 // Both runs stay inside the obstacle-free spawn circle (radius 25 m).
 for (const run of [
-  // Circle: the radius at full speed is about 13 m. This spawn point (found by tracing) centres the circle near the origin.
-  { name: 'circling', x: -6.5, z: 10, ticks: TICK_RATE * 10, steer: () => 1 },
+  // Circle: the radius at full speed is about 11 m. This spawn point (found by tracing) centres the circle near the origin.
+  { name: 'circling', x: 7.4, z: -3.5, ticks: TICK_RATE * 10, steer: () => 1 },
   // Zigzag: flip steering every 1/3 s while driving up the middle.
   { name: 'zigzag', x: 0, z: -20, ticks: TICK_RATE * 3, steer: (i: number) => (Math.floor(i / 20) % 2 ? 1 : -1) },
 ]) {
@@ -79,7 +87,117 @@ for (const run of [
     prev = s.speed;
   }
   assert(maxR < 25, `${run.name}: stayed in the clear spawn area (max r=${maxR.toFixed(1)})`);
-  assert(worstDrop < 0.01, `${run.name}: no speed stalls at full throttle (worst drop ${worstDrop.toFixed(3)} m/s)`);
+  // Crossing from road to grass legitimately slows the tank by up to braking × DT per tick (about 0.23 m/s).
+  // The old ground-snag stall dropped several m/s in a single tick.
+  const maxBrakePerTick = MEDIUM_TANK.braking * 1.1 / TICK_RATE;
+  assert(worstDrop <= maxBrakePerTick + 1e-6,
+    `${run.name}: no speed stalls at full throttle (worst drop ${worstDrop.toFixed(3)} m/s/tick, braking limit ${maxBrakePerTick.toFixed(3)})`);
+  sim.dispose();
+}
+
+// The Rapier heightfield collider (used later by shells and raycasts) must line up with heightAt().
+{
+  const sim = await Sim.create(SEED);
+  let worst = 0, hits = 0;
+  for (const [x, z] of [[37.3, -81.1], [-120.5, 66.2], [150.2, 149.9], [-10.2, 140.7], [88.8, 12.3], [-170.1, -60.6]]) {
+    // Shoot rays down from high above, hitting only the terrain collider.
+    const ray = new RAPIER.Ray({ x, y: 200, z }, { x: 0, y: -1, z: 0 });
+    const hit = sim.world.castRay(ray, 500, true, undefined, undefined, undefined, undefined, (c) => c.shape.type === RAPIER.ShapeType.HeightField);
+    if (!hit) continue;
+    hits++;
+    worst = Math.max(worst, Math.abs(200 - hit.timeOfImpact - heightAt(sim.map.terrain, x, z)));
+  }
+  assert(hits === 6, `all terrain raycasts hit (${hits}/6)`);
+  assert(worst < 0.1, `heightfield collider matches heightAt() (worst ${worst.toFixed(3)} m)`);
+  sim.dispose();
+}
+
+// Steep slopes: find terrain steeper than the tank can climb, and drive straight up at it.
+{
+  const sim = await Sim.create(SEED);
+  const terrain = sim.map.terrain;
+  const tanMax = Math.tan((MEDIUM_TANK.maxSlopeDeg * Math.PI) / 180);
+  const slopeAt = (x: number, z: number) => { const g = gradientAt(terrain, x, z); return Math.hypot(g.x, g.z); };
+
+  // The steepest sample point on a 2 m grid.
+  let best = { x: 0, z: 0, s: 0 };
+  for (let x = -170; x <= 170; x += 2) for (let z = -170; z <= 170; z += 2) {
+    const sl = slopeAt(x, z);
+    if (sl > best.s) best = { x, z, s: sl };
+  }
+  assert(best.s > tanMax, `map has unclimbable slopes (steepest ${(Math.atan(best.s) * 180 / Math.PI).toFixed(1)}°)`);
+
+  // Walk downhill from it to gentle ground, then spawn there facing uphill.
+  let x = best.x, z = best.z;
+  for (let i = 0; i < 200 && slopeAt(x, z) > tanMax * 0.5; i++) {
+    const g = gradientAt(terrain, x, z), l = Math.hypot(g.x, g.z);
+    x -= g.x / l; z -= g.z / l;
+  }
+  const g = gradientAt(terrain, best.x, best.z);
+  const tank = sim.spawnTank(x, z, Math.atan2(g.x, g.z));
+  let worstSlope = 0;
+  for (let i = 0; i < TICK_RATE * 8; i++) {
+    sim.step(new Map([[tank.id, { throttle: 1, steer: 0, aimYaw: tank.yaw }]]));
+    const s = tank.state();
+    worstSlope = Math.max(worstSlope, slopeAt(s.x, s.z));
+  }
+  const s = tank.state();
+  assert(Object.values(s).every(Number.isFinite), 'slope test: no NaN');
+  assert(worstSlope < tanMax * 1.15,
+    `tank can't climb past the slope limit (steepest ground reached ${(Math.atan(worstSlope) * 180 / Math.PI).toFixed(1)}°, limit ${MEDIUM_TANK.maxSlopeDeg}°)`);
+  sim.dispose();
+}
+
+// Surface materials: every type exists, obstacles stay off roads, and each surface sets the top speed.
+{
+  const sim = await Sim.create(SEED);
+  const { terrain, obstacles } = sim.map;
+  const counts = new Map<number, number>();
+  for (const v of terrain.materials) counts.set(v, (counts.get(v) ?? 0) + 1);
+  for (const mat of Object.values(Material)) {
+    const pct = (100 * (counts.get(mat) ?? 0)) / terrain.materials.length;
+    const [lo, hi] = mat === Material.Grass ? [50, 95] : [0.5, 20];
+    assert(pct > lo && pct < hi, `${MATERIAL_PROPS[mat].name} covers a sane share of the map (${pct.toFixed(1)}%)`);
+  }
+  assert(obstacles.every((o) => materialAt(terrain, o.x, o.z) !== Material.Road), 'no obstacle stands on a road');
+
+  // The perimeter walls are 400 m long. The search stays 20 m inside them, so leave them out of the clearance check.
+  const interior = obstacles.filter((o) => o.kind === 'rock' || Math.max(o.hx, o.hz) < 100);
+  /** A spot and heading with `len` metres of gentle, clear ground of one material straight ahead. */
+  const findStretch = (mat: Material, len: number) => {
+    for (let x = -180; x <= 180; x += 3) for (let z = -180; z <= 180; z += 3) {
+      if (materialAt(terrain, x, z) !== mat) continue;
+      for (let k = 0; k < 16; k++) {
+        // 16 compass headings. Only setup code uses trig here; the sim itself is unaffected.
+        const yaw = (k / 16) * 2 * Math.PI, fx = Math.sin(yaw), fz = Math.cos(yaw);
+        let ok = true;
+        for (let d = -4; d <= len && ok; d += 1) {
+          const px = x + fx * d, pz = z + fz * d;
+          const g = gradientAt(terrain, px, pz);
+          ok = materialAt(terrain, px, pz) === mat && Math.hypot(g.x, g.z) < 0.08 &&
+            interior.every((o) => Math.hypot(o.x - px, o.z - pz) > (o.kind === 'rock' ? o.radius : Math.hypot(o.hx, o.hz)) + 4);
+        }
+        if (ok) return { x, z, yaw };
+      }
+    }
+    return null;
+  };
+
+  for (const mat of [Material.Road, Material.Grass, Material.Sand, Material.Mud, Material.Water]) {
+    const props = MATERIAL_PROPS[mat];
+    const expected = MEDIUM_TANK.maxForwardSpeed * props.speed;
+    // Time to reach top speed at this surface's acceleration, plus 1 s of margin.
+    const tAccel = expected / (MEDIUM_TANK.acceleration * props.traction);
+    const secs = tAccel + 1;
+    const len = expected * (secs - tAccel / 2) + 3; // distance covered: accelerating, then at top speed
+    const spot = findStretch(mat, len);
+    assert(spot, `${props.name}: found a ${len.toFixed(0)} m flat stretch to test on`);
+    const tank = sim.spawnTank(spot.x, spot.z, spot.yaw);
+    for (let i = 0; i < Math.ceil(secs * TICK_RATE); i++) sim.step(new Map([[tank.id, { throttle: 1, steer: 0, aimYaw: spot.yaw }]]));
+    const v = tank.state().speed;
+    assert(Math.abs(v - expected) < 0.05,
+      `${props.name}: top speed ${(v * 3.6).toFixed(1)} km/h (expected ${(expected * 3.6).toFixed(1)})`);
+  }
   sim.dispose();
 }
 
