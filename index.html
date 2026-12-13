@@ -12,16 +12,34 @@
         font: 13px/1.5 ui-monospace, Menlo, monospace; text-shadow: 0 1px 2px #000;
         pointer-events: none; white-space: pre;
       }
+      /* Where the barrel points (a straight line, no gravity). It lags the aim dot while the turret turns. */
       #crosshair {
-        position: fixed; left: 50%; top: 50%; width: 14px; height: 14px;
-        margin: -7px 0 0 -7px; border: 2px solid rgba(255,255,255,.8);
-        border-radius: 50%; pointer-events: none;
+        position: fixed; left: 0; top: 0; width: 14px; height: 14px;
+        margin: -8px 0 0 -8px; border: 1px solid rgba(255,255,255,.55);
+        border-radius: 50%; pointer-events: none; display: none;
       }
+      /* Fixed holdover marks under the ring (moved with it). JS sets each mark's offset below the ring. */
+      #holdover { position: fixed; left: 0; top: 0; pointer-events: none; display: none; }
+      #holdover div { position: absolute; left: -5px; width: 10px; height: 1px; background: rgba(255,255,255,.3); }
+      /* Screen centre: where you're asking the barrel to point. */
+      #aimdot {
+        position: fixed; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px;
+        background: rgba(255,255,255,.6); border-radius: 50%; pointer-events: none;
+      }
+      /* Where a shell would actually land, after gravity drop (training aid, G toggles it). */
+      #gunsight {
+        position: fixed; left: 0; top: 0; width: 10px; height: 10px; margin: -7px 0 0 -7px;
+        border: 2px solid #ffd24a; pointer-events: none; display: none;
+      }
+      #gunsight.on-target { border-color: #ff4a3a; background: rgba(255, 74, 58, .35); }
     </style>
   </head>
   <body>
     <div id="app"></div>
+    <div id="aimdot"></div>
     <div id="crosshair"></div>
+    <div id="holdover"></div>
+    <div id="gunsight"></div>
     <div id="hud">Loading…</div>
     <script type="module" src="/src/client/main.ts"></script>
   </body>

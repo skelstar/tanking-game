@@ -8,7 +8,9 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import { Sim } from '../src/sim/world';
 import { gradientAt, heightAt } from '../src/sim/terrain';
-import { MEDIUM_TANK } from '../src/sim/tank';
+import { MEDIUM_TANK, RESPAWN_DELAY } from '../src/sim/tank';
+import { solveLowArc } from '../src/sim/ballistics';
+import type { SimEvent } from '../src/sim/world';
 import { Material, MATERIAL_PROPS, materialAt } from '../src/sim/materials';
 import { TICK_RATE, WORLD_SIZE } from '../src/sim/constants';
 import type { TankInput } from '../src/sim/input';
@@ -21,6 +23,8 @@ function scriptedInput(tick: number): TankInput {
     throttle: t < 4 ? 1 : t < 6 ? -1 : 0.6,
     steer: t > 2 && t < 3 ? 1 : t > 7 ? -0.5 : 0,
     aimYaw: Math.sin(t) * 2,
+    aimPitch: 0.05,
+    fire: t > 1 && t < 9, // shells and explosions are part of the determinism check
   };
 }
 
@@ -47,7 +51,7 @@ const t = a.snap.tanks.find((s) => s.id === a.tankId)!;
 const idle = a.snap.tanks.find((s) => s.id === a.idleId)!;
 console.log('player tank after 10s:', t);
 
-assert(Object.values(t).every(Number.isFinite), 'no NaN/Infinity in tank state');
+assert(Object.values(t).filter((v) => typeof v === 'number').every(Number.isFinite), 'no NaN/Infinity in tank state');
 assert(Math.hypot(t.x, t.z) > 20, 'tank moved a meaningful distance');
 {
   const g = heightAt((await Sim.create(SEED)).map.terrain, t.x, t.z);
@@ -142,7 +146,7 @@ for (const run of [
     worstSlope = Math.max(worstSlope, slopeAt(s.x, s.z));
   }
   const s = tank.state();
-  assert(Object.values(s).every(Number.isFinite), 'slope test: no NaN');
+  assert(Object.values(s).filter((v) => typeof v === 'number').every(Number.isFinite), 'slope test: no NaN');
   assert(worstSlope < tanMax * 1.15,
     `tank can't climb past the slope limit (steepest ground reached ${(Math.atan(worstSlope) * 180 / Math.PI).toFixed(1)}°, limit ${MEDIUM_TANK.maxSlopeDeg}°)`);
   sim.dispose();
@@ -198,6 +202,106 @@ for (const run of [
     assert(Math.abs(v - expected) < 0.05,
       `${props.name}: top speed ${(v * 3.6).toFixed(1)} km/h (expected ${(expected * 3.6).toFixed(1)})`);
   }
+  sim.dispose();
+}
+
+// ---- Shooting ----
+
+/** Step until an event of `type` appears (or `maxTicks` pass). Returns the event and the ticks taken. */
+function stepUntil(sim: Sim, inputs: Map<number, object>, type: SimEvent['type'], maxTicks = TICK_RATE * 15) {
+  for (let i = 1; i <= maxTicks; i++) {
+    sim.step(inputs);
+    const e = sim.snapshot().events.find((ev) => ev.type === type);
+    if (e) return { event: e, ticks: i };
+  }
+  return null;
+}
+
+// The predicted impact point must match where the real shell lands, when nothing moves.
+{
+  const sim = await Sim.create(SEED);
+  const tank = sim.spawnTank(0, 0, 0);
+  const aim = { throttle: 0, steer: 0, aimYaw: 0.3, aimPitch: 0.04 };
+  for (let i = 0; i < TICK_RATE; i++) sim.step(new Map([[tank.id, { ...aim, fire: false }]])); // let the gun settle
+  const predicted = sim.predictImpact(tank.id);
+  assert(predicted, 'predictImpact finds a landing point');
+  const r = stepUntil(sim, new Map([[tank.id, { ...aim, fire: true }]]), 'explode');
+  assert(r && r.event.type === 'explode', 'the shell explodes');
+  const e = r.event as Extract<SimEvent, { type: 'explode' }>;
+  const err = Math.hypot(e.x - predicted.point.x, e.y - predicted.point.y, e.z - predicted.point.z);
+  const range = Math.hypot(e.x, e.z);
+  assert(err < 1e-6, `prediction matches the real impact (error ${err.toExponential(1)} m at ${range.toFixed(0)} m range, ${r.ticks} ticks of flight)`);
+  sim.dispose();
+}
+
+// Hits, damage, destruction and respawn.
+{
+  const sim = await Sim.create(SEED);
+  const shooter = sim.spawnTank(-12, 0, Math.PI / 2); // faces +X
+  const target = sim.spawnTank(12, 0, 0); // side-on to the shooter
+  // Aim with the same ballistic solve the client uses: from the gun pivot to the target's centre.
+  const { pivot } = shooter.muzzle();
+  const tc = target.body.translation();
+  const pitch = solveLowArc(Math.hypot(tc.x - pivot.x, tc.z - pivot.z), tc.y - pivot.y, MEDIUM_TANK.muzzleSpeed)!;
+  const aim = { throttle: 0, steer: 0, aimYaw: Math.PI / 2, aimPitch: pitch };
+  for (let i = 0; i < TICK_RATE; i++) sim.step(new Map([[shooter.id, { ...aim, fire: false }]]));
+
+  const firing = new Map([[shooter.id, { ...aim, fire: true }]]);
+  const hit1 = stepUntil(sim, firing, 'explode');
+  const e1 = hit1?.event as Extract<SimEvent, { type: 'explode' }> | undefined;
+  assert(e1?.directHitTankId === target.id, 'first shell is a direct hit on the target');
+  const hp1 = target.hp;
+  assert(hp1 < 100 - MEDIUM_TANK.directDamage && hp1 > 100 - MEDIUM_TANK.directDamage - MEDIUM_TANK.splashDamage,
+    `direct hit does direct + splash damage (hp now ${hp1.toFixed(1)})`);
+  assert(shooter.hp === 100, 'shooter is outside its own splash radius');
+
+  let hits = 1;
+  let destroyed = false;
+  for (let i = 0; i < TICK_RATE * 15 && !destroyed; i++) {
+    sim.step(firing);
+    const evs = sim.snapshot().events;
+    hits += evs.filter((ev) => ev.type === 'explode' && ev.directHitTankId === target.id).length;
+    destroyed = evs.some((ev) => ev.type === 'destroyed' && ev.tankId === target.id);
+  }
+  assert(destroyed && !target.alive && target.hp === 0 && hits === 3, `target destroyed by direct hit number ${hits} (expected 3)`);
+  const wreckPos = target.state();
+  sim.step(new Map([[target.id, { throttle: 1, steer: 1, aimYaw: 0, aimPitch: 0, fire: true }]]));
+  const after = target.state();
+  assert(after.x === wreckPos.x && after.z === wreckPos.z && sim.snapshot().events.every((ev) => ev.type !== 'fire' || ev.tankId !== target.id),
+    'wrecks ignore input (no driving or firing)');
+
+  // Stop shooting and wait for the respawn.
+  const idle = new Map([[shooter.id, { ...aim, fire: false }]]);
+  const resp = stepUntil(sim, idle, 'respawn', TICK_RATE * (RESPAWN_DELAY + 1));
+  assert(resp && target.state().alive && target.state().hp === 100, `target respawns with full health ${RESPAWN_DELAY} s after destruction`);
+  sim.dispose();
+}
+
+// Shells must not pass through walls: each tick's path is swept, not just the end points.
+{
+  const sim = await Sim.create(SEED);
+  const half = WORLD_SIZE / 2;
+  const tank = sim.spawnTank(3, half - 15, 0); // faces the +Z perimeter wall, whose inner face is at half - 1
+  const aim = { throttle: 0, steer: 0, aimYaw: 0, aimPitch: 0 };
+  for (let i = 0; i < 10; i++) sim.step(new Map([[tank.id, { ...aim, fire: false }]]));
+  const r = stepUntil(sim, new Map([[tank.id, { ...aim, fire: true }]]), 'explode');
+  const e = r?.event as Extract<SimEvent, { type: 'explode' }> | undefined;
+  assert(e && Math.abs(e.z - (half - 1)) < 0.05, `shell bursts on the wall face (z=${e?.z.toFixed(3)}, wall at ${half - 1})`);
+  assert(sim.shells.length === 0, 'no shell continues past the wall');
+  sim.dispose();
+}
+
+// Reload: holding fire for 10 s fires once every reloadTime.
+{
+  const sim = await Sim.create(SEED);
+  const tank = sim.spawnTank(0, 0, 0);
+  let shots = 0;
+  for (let i = 0; i < TICK_RATE * 10; i++) {
+    sim.step(new Map([[tank.id, { throttle: 0, steer: 0, aimYaw: 0, aimPitch: 0.3, fire: true }]]));
+    shots += sim.snapshot().events.filter((ev) => ev.type === 'fire').length;
+  }
+  const expected = Math.ceil(10 / MEDIUM_TANK.reloadTime);
+  assert(shots === expected, `holding fire for 10 s fires ${shots} shells (expected ${expected})`);
   sim.dispose();
 }
 

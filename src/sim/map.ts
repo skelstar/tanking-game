@@ -1,6 +1,6 @@
 import { createRng } from './rng';
 import { WORLD_SIZE } from './constants';
-import { generateTerrain, heightAt, type Terrain } from './terrain';
+import { generateTerrain, gradientAt, heightAt, type Terrain } from './terrain';
 import { Material, materialAt, paintMaterials, type Polyline } from './materials';
 
 /** Obstacles are positioned by their centre (x, y, z). Bases are sunk into the terrain so no gaps show. */
@@ -109,4 +109,35 @@ export function generateMap(seed: number): MapDef {
 /** Ground height at a world position. Tanks follow this height directly instead of resting on a collider. */
 export function groundHeightAt(map: MapDef, x: number, z: number): number {
   return heightAt(map.terrain, x, z);
+}
+
+/**
+ * The nearest spot to (x, z) that is clear of obstacles, dry and gentle enough to spawn a tank on.
+ * It searches outward in rings of increasing radius and returns (x, z) unchanged if no spot is found.
+ */
+export function findSpawnSpot(map: MapDef, x: number, z: number, clearance = 5): { x: number; z: number } {
+  const t = map.terrain;
+  const ok = (px: number, pz: number) => {
+    if (Math.abs(px) > map.size / 2 - 15 || Math.abs(pz) > map.size / 2 - 15) return false;
+    if (materialAt(t, px, pz) === Material.Water) return false;
+    const g = gradientAt(t, px, pz);
+    if (g.x * g.x + g.z * g.z > 0.25 * 0.25) return false;
+    return map.obstacles.every((o) => {
+      const r = o.kind === 'rock' ? o.radius : Math.sqrt(o.hx * o.hx + o.hz * o.hz);
+      // The perimeter walls are handled by the bounds check above.
+      if (o.kind === 'box' && Math.max(o.hx, o.hz) >= map.size / 4) return true;
+      const dx = o.x - px, dz = o.z - pz;
+      return dx * dx + dz * dz > (r + clearance) * (r + clearance);
+    });
+  };
+  for (let radius = 0; radius <= 60; radius += 3) {
+    const steps = Math.max(1, Math.round((2 * Math.PI * radius) / 3));
+    for (let k = 0; k < steps; k++) {
+      // Only setup code uses trig here. Spawn spots are chosen once, on the server, and sent as positions.
+      const a = (k / steps) * 2 * Math.PI;
+      const px = x + Math.cos(a) * radius, pz = z + Math.sin(a) * radius;
+      if (ok(px, pz)) return { x: px, z: pz };
+    }
+  }
+  return { x, z };
 }
