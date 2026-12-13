@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tanking</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+      #app { position: fixed; inset: 0; }
+      #hud {
+        position: fixed; left: 12px; top: 10px; color: #fff;
+        font: 13px/1.5 ui-monospace, Menlo, monospace; text-shadow: 0 1px 2px #000;
+        pointer-events: none; white-space: pre;
+      }
+      #crosshair {
+        position: fixed; left: 50%; top: 50%; width: 14px; height: 14px;
+        margin: -7px 0 0 -7px; border: 2px solid rgba(255,255,255,.8);
+        border-radius: 50%; pointer-events: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="crosshair"></div>
+    <div id="hud">Loading…</div>
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
+</html>
