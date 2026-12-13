@@ -95,11 +95,32 @@ export class Sim {
     return new Sim(seed);
   }
 
-  spawnTank(x: number, z: number, yaw = 0, spec: TankSpec = MEDIUM_TANK): Tank {
-    const tank = new Tank(RAPIER, this.world, this.map.terrain, this.nextTankId++, spec, x, z, yaw);
+  /** Spawn a tank. `id` is only for mirror worlds, which reuse the server's ids. Normally ids are assigned. */
+  spawnTank(x: number, z: number, yaw = 0, spec: TankSpec = MEDIUM_TANK, id?: number): Tank {
+    if (id !== undefined && this.tanks.has(id)) throw new Error(`tank ${id} already exists`);
+    const tankId = id ?? this.nextTankId++;
+    this.nextTankId = Math.max(this.nextTankId, tankId + 1);
+    const tank = new Tank(RAPIER, this.world, this.map.terrain, tankId, spec, x, z, yaw);
     this.tanks.set(tank.id, tank);
     this.tankByCollider.set(tank.collider.handle, tank);
     return tank;
+  }
+
+  /** Remove a tank (for example when its player disconnects). Its shells keep flying. */
+  removeTank(id: number): void {
+    const tank = this.tanks.get(id);
+    if (!tank) return;
+    this.tankByCollider.delete(tank.collider.handle);
+    this.world.removeRigidBody(tank.body); // also removes its collider
+    this.tanks.delete(id);
+  }
+
+  /**
+   * Mirror worlds only: make tanks moved with Tank.applyState() visible to raycasts.
+   * Runs a physics step, which is cheap because the world has no dynamic bodies. It doesn't advance the game.
+   */
+  refreshQueries(): void {
+    this.world.step();
   }
 
   /** Advance one fixed tick. Tanks with no input this tick receive neutral input and keep their aim. */
@@ -124,6 +145,11 @@ export class Sim {
     this.stepShells();
     for (const tank of firing) this.fire(tank);
     this.tick++;
+  }
+
+  /** Events from the most recent tick. */
+  get lastEvents(): readonly SimEvent[] {
+    return this.events;
   }
 
   snapshot(): SimSnapshot {
@@ -175,7 +201,7 @@ export class Sim {
     // If the barrel pokes into something (such as a wall the tank is pressed against), the shell bursts there.
     const inBarrel = this.raycast(pivot, sub(tip, pivot), 1, tank.id);
     if (inBarrel) {
-      this.explode(inBarrel, tank);
+      this.explode(inBarrel, tank.id);
       return;
     }
     this.shells.push({ id: this.nextShellId++, ownerId: tank.id, pos: tip, vel: scale(dir, tank.spec.muzzleSpeed), age: 0 });
@@ -188,7 +214,7 @@ export class Sim {
       const { next, nextVel, seg } = shellStep(shell.pos, shell.vel);
       const hit = this.raycast(shell.pos, seg, 1, shell.ownerId);
       if (hit) {
-        this.explode(hit, this.tanks.get(shell.ownerId)!);
+        this.explode(hit, shell.ownerId);
         this.shells.splice(i, 1);
         continue;
       }
@@ -200,10 +226,11 @@ export class Sim {
   }
 
   /** Direct-hit damage to the tank struck, plus splash damage to every living tank in range. */
-  private explode(hit: RayHit, owner: Tank): void {
+  private explode(hit: RayHit, ownerId: number): void {
     const { point } = hit;
     this.events.push({ type: 'explode', x: point.x, y: point.y, z: point.z, directHitTankId: hit.tankId });
-    const spec = owner.spec;
+    // The owner may have disconnected since firing. Its shells still use the standard gun's damage.
+    const spec = this.tanks.get(ownerId)?.spec ?? MEDIUM_TANK;
     for (const tank of this.tanks.values()) {
       if (!tank.alive) continue;
       const c = tank.body.translation();
@@ -212,8 +239,8 @@ export class Sim {
       if (tank.id === hit.tankId) amount += spec.directDamage;
       if (amount <= 0) continue;
       const destroyed = tank.damage(amount);
-      this.events.push({ type: 'damage', tankId: tank.id, amount, hp: tank.hp, byTankId: owner.id });
-      if (destroyed) this.events.push({ type: 'destroyed', tankId: tank.id, byTankId: owner.id });
+      this.events.push({ type: 'damage', tankId: tank.id, amount, hp: tank.hp, byTankId: ownerId });
+      if (destroyed) this.events.push({ type: 'destroyed', tankId: tank.id, byTankId: ownerId });
     }
   }
 

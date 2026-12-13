@@ -5,18 +5,26 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && npm run build:server",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "sim:smoke": "tsx scripts/sim-smoke.ts"
+    "sim:smoke": "tsx scripts/sim-smoke.ts",
+    "server": "tsx src/server/main.ts",
+    "bot": "tsx scripts/bot.ts",
+    "net:smoke": "tsx scripts/net-smoke.ts",
+    "build:server": "esbuild src/server/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist-server/server.mjs --external:bufferutil --external:utf-8-validate --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\"",
+    "start": "STATIC_DIR=dist node dist-server/server.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",
-    "three": "^0.187.0"
+    "three": "^0.187.0",
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/three": "^0.187.0",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"

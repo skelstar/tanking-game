@@ -1,13 +1,13 @@
-import { DT } from '../sim/constants';
-import { lerpAngle } from '../sim/math';
 import { MATERIAL_PROPS, materialAt } from '../sim/materials';
-import { findSpawnSpot } from '../sim/map';
 import { solveLowArc } from '../sim/ballistics';
-import type { TankState } from '../sim/tank';
-import { Sim, type ShellState, type SimEvent, type SimSnapshot } from '../sim/world';
+import { MEDIUM_TANK } from '../sim/tank';
+import type { Sim } from '../sim/world';
+import { WS_PATH } from '../net/protocol';
 import { PlayerInput } from './input';
 import { GameRenderer } from './renderer';
+import { LocalSession, NetSession, type Session } from './session';
 
+/** Offline mode's map seed. Online, the server's welcome message sets the seed. */
 const SEED = 1234;
 /** How far the aim and barrel rays reach. Beyond this (open sky) they use the farthest point. */
 const AIM_RANGE = 600;
@@ -19,14 +19,26 @@ const AIM_RANGE = 600;
  */
 const HOLDOVER_MAX_RANGE = 150;
 const HOLDOVER_MARKS = 4;
-
 /** Skip this much of the aim ray, measured from the camera (which orbits 14 m from the tank). */
 const CAM_RAY_SKIP = 11;
 
-/** Dummy targets: rough positions. Each is moved to the nearest clear, dry, gentle spot. */
-const TARGET_SPOTS: [number, number][] = [
-  [12, 22], [-18, 14], [45, 35], [-60, -25], [25, -70], [-35, 85], [95, 5], [-110, 60], [70, 120], [140, -90],
-];
+/**
+ * Pick the session from the URL. The deployed build (served by the game server) plays online by default.
+ * The Vite dev server plays offline by default.
+ *   ?offline                offline: the sim runs in the browser
+ *   ?server                 online, via this page's own host at /ws (in dev, Vite forwards /ws to the server on 8080)
+ *   ?server=host:port       online, at that host (ws://, or wss:// when the page is served over https)
+ *   ?server=wss://host/ws   online, at that exact URL
+ */
+async function openSession(): Promise<Session> {
+  const params = new URLSearchParams(location.search);
+  const param = params.get('server');
+  const online = params.has('offline') ? false : param !== null || import.meta.env.PROD;
+  if (!online) return LocalSession.create(SEED);
+  const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const url = !param ? `${scheme}${location.host}${WS_PATH}` : /^wss?:\/\//.test(param) ? param : `${scheme}${param}${WS_PATH}`;
+  return NetSession.connect(url);
+}
 
 async function main() {
   const hud = document.getElementById('hud')!;
@@ -34,61 +46,53 @@ async function main() {
   const barrelRing = document.getElementById('crosshair')!;
   const holdover = document.getElementById('holdover')!;
   const holdoverMarks = Array.from({ length: HOLDOVER_MARKS }, () => holdover.appendChild(document.createElement('div')));
+  const lowestHold = solveLowArc(HOLDOVER_MAX_RANGE, 0, MEDIUM_TANK.muzzleSpeed) ?? 0;
+  const holdoverAngles = holdoverMarks.map((_, i) => (lowestHold * (i + 1)) / HOLDOVER_MARKS);
   // The impact marker is a training aid: hidden by default, toggled with G.
   let showImpact = false;
   window.addEventListener('keydown', (e) => {
     if (e.code === 'KeyG') showImpact = !showImpact;
   });
-  const sim = await Sim.create(SEED);
 
-  const player = sim.spawnTank(0, 0, 0);
-  const lowestHold = solveLowArc(HOLDOVER_MAX_RANGE, 0, player.spec.muzzleSpeed) ?? 0;
-  const holdoverAngles = holdoverMarks.map((_, i) => (lowestHold * (i + 1)) / HOLDOVER_MARKS);
-  for (const [x, z] of TARGET_SPOTS) {
-    const spot = findSpawnSpot(sim.map, x, z);
-    // Face roughly toward spawn, so targets show their sides and fronts.
-    sim.spawnTank(spot.x, spot.z, Math.atan2(-spot.x, -spot.z) + 0.6);
-  }
-
-  const renderer = new GameRenderer(document.getElementById('app')!, sim.map);
+  hud.textContent = 'Connecting…';
+  const session = await openSession();
+  const { playerId } = session;
+  const renderer = new GameRenderer(document.getElementById('app')!, session.map);
   const input = new PlayerInput(renderer.canvas);
 
-  // Fixed-timestep loop: the sim advances in DT steps, and rendering interpolates between the last two snapshots.
-  let prev: SimSnapshot = sim.snapshot();
-  let curr: SimSnapshot = prev;
-  let acc = 0;
   let last = performance.now();
   let fpsFrames = 0, fpsTime = 0, fps = 0;
   let kills = 0;
 
   const frame = (now: number) => {
+    requestAnimationFrame(frame);
     const frameDt = Math.min((now - last) / 1000, 0.25);
     last = now;
-    acc += frameDt;
 
-    const playerTank = sim.tanks.get(player.id)!;
-    input.update(playerTank.yaw);
-    const aim = solveAim(sim, renderer, player.id);
+    // Online, the player's tank doesn't exist until the first snapshot arrives.
+    const playerTank = session.world.tanks.get(playerId);
+    if (playerTank) input.update(playerTank.yaw);
+    const aim = playerTank ? solveAim(session.world, renderer, playerId) : { yaw: 0, pitch: 0, range: 0 };
 
-    const events: SimEvent[] = [];
-    while (acc >= DT) {
-      prev = curr;
-      sim.step(new Map([[player.id, input.sample(aim.yaw, aim.pitch)]]));
-      curr = sim.snapshot();
-      events.push(...curr.events);
-      acc -= DT;
-    }
-    kills += events.filter((e) => e.type === 'destroyed' && e.byTankId === player.id).length;
+    const { tanks, shells, events } = session.update(frameDt, input.sample(aim.yaw, aim.pitch));
+    kills += events.filter((e) => e.type === 'destroyed' && e.byTankId === playerId).length;
     renderer.handleEvents(events);
+    renderer.render(tanks, shells, playerId, input.camYaw, input.camPitch, frameDt);
 
-    const alpha = acc / DT;
-    const tanks = interpolateTanks(prev, curr, alpha);
-    const shells = interpolateShells(prev, curr, alpha);
-    renderer.render(tanks, shells, player.id, input.camYaw, input.camPitch, frameDt);
+    fpsFrames++;
+    fpsTime += frameDt;
+    if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
+
+    const me = tanks.find((t) => t.id === playerId);
+    if (!me || !playerTank) {
+      hud.textContent = session.status();
+      barrelRing.style.display = holdover.style.display = gunsight.style.display = 'none';
+      return;
+    }
 
     // Barrel ring: where the barrel points in a straight line. It lags the centre dot while the turret turns,
     // and it stops at the gun's elevation limits.
-    const barrelPoint = playerTank.alive ? barrelLineHit(sim, player.id) : null;
+    const barrelPoint = me.alive ? barrelLineHit(session.world, playerId) : null;
     const ringScreen = barrelPoint ? renderer.toScreen(barrelPoint) : null;
     barrelRing.style.display = holdover.style.display = ringScreen ? 'block' : 'none';
     if (ringScreen) {
@@ -99,7 +103,7 @@ async function main() {
     }
 
     // Gunsight: where a shell would actually land, after gravity drop.
-    const impact = playerTank.alive && showImpact ? sim.predictImpact(player.id) : null;
+    const impact = me.alive && showImpact ? session.world.predictImpact(playerId) : null;
     const screen = impact ? renderer.toScreen(impact.point) : null;
     gunsight.style.display = screen ? 'block' : 'none';
     if (screen) {
@@ -107,21 +111,15 @@ async function main() {
       gunsight.classList.toggle('on-target', impact!.tankId !== null);
     }
 
-    fpsFrames++;
-    fpsTime += frameDt;
-    if (fpsTime >= 0.5) { fps = Math.round(fpsFrames / fpsTime); fpsFrames = 0; fpsTime = 0; }
-    const me = tanks.find((t) => t.id === player.id)!;
-    const surface = MATERIAL_PROPS[materialAt(sim.map.terrain, me.x, me.z)].name;
-    const gun = !me.alive ? `DESTROYED: respawning in ${playerTank.respawnTimer.toFixed(0)} s`
+    const surface = MATERIAL_PROPS[materialAt(session.map.terrain, me.x, me.z)].name;
+    const gun = !me.alive ? `DESTROYED: respawning in ${Math.ceil(me.respawnTimer)} s`
       : me.reload > 0 ? `reloading ${me.reload.toFixed(1)} s` : 'READY';
     hud.textContent =
-      `hp ${Math.ceil(me.hp).toString().padStart(3)}   gun ${gun.padEnd(16)}   kills ${kills}\n` +
+      `hp ${Math.ceil(me.hp).toString().padStart(3)}   gun ${gun.padEnd(16)}   kills ${kills}   ${session.status()}\n` +
       `speed ${(me.speed * 3.6).toFixed(0).padStart(3)} km/h   ${surface.padEnd(13)}   aim ${aim.range.toFixed(0)} m   ${fps} fps\n` +
       (input.pointerLocked
         ? 'WASD: drive   mouse: aim   click / Space: fire   C: recenter camera   G: impact marker   Esc: release mouse'
         : 'Click to capture the mouse');
-
-    requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);
 }
@@ -131,7 +129,7 @@ async function main() {
  * There is no correction for shell drop: at long range the player aims high.
  * Aiming from the gun pivot, rather than along the camera ray, corrects the parallax between camera and gun.
  */
-function solveAim(sim: Sim, renderer: GameRenderer, playerId: number) {
+function solveAim(world: Sim, renderer: GameRenderer, playerId: number) {
   const cam = renderer.camera;
   const unit = cam.getWorldDirection(cam.position.clone());
   // Start the ray most of the way to the tank, so a wall or rock behind the tank (between it and the camera)
@@ -139,11 +137,10 @@ function solveAim(sim: Sim, renderer: GameRenderer, playerId: number) {
   const start = cam.position.clone().addScaledVector(unit, CAM_RAY_SKIP);
   const dir = unit.multiplyScalar(AIM_RANGE);
   const origin = { x: start.x, y: start.y, z: start.z };
-  const hit = sim.raycast(origin, { x: dir.x, y: dir.y, z: dir.z }, 1, playerId);
+  const hit = world.raycast(origin, { x: dir.x, y: dir.y, z: dir.z }, 1, playerId);
   const target = hit?.point ?? { x: origin.x + dir.x, y: origin.y + dir.y, z: origin.z + dir.z };
 
-  const tank = sim.tanks.get(playerId)!;
-  const { pivot } = tank.muzzle();
+  const { pivot } = world.tanks.get(playerId)!.muzzle();
   const dx = target.x - pivot.x, dy = target.y - pivot.y, dz = target.z - pivot.z;
   const d = Math.hypot(dx, dz);
   // Straight line from the gun pivot. The gun clamps this to its elevation limits.
@@ -151,43 +148,13 @@ function solveAim(sim: Sim, renderer: GameRenderer, playerId: number) {
 }
 
 /** Where the barrel's straight line (ignoring gravity) meets the world, or a far point along it. */
-function barrelLineHit(sim: Sim, playerId: number) {
-  const { tip, dir } = sim.tanks.get(playerId)!.muzzle();
+function barrelLineHit(world: Sim, playerId: number) {
+  const { tip, dir } = world.tanks.get(playerId)!.muzzle();
   const ray = { x: dir.x * AIM_RANGE, y: dir.y * AIM_RANGE, z: dir.z * AIM_RANGE };
-  return sim.raycast(tip, ray, 1, playerId)?.point ?? { x: tip.x + ray.x, y: tip.y + ray.y, z: tip.z + ray.z };
-}
-
-function interpolateTanks(a: SimSnapshot, b: SimSnapshot, t: number): TankState[] {
-  const before = new Map(a.tanks.map((s) => [s.id, s]));
-  return b.tanks.map((s) => {
-    const p = before.get(s.id);
-    // Don't interpolate across a respawn: the tank teleports.
-    if (!p || p.alive !== s.alive) return s;
-    return {
-      ...s,
-      x: p.x + (s.x - p.x) * t,
-      y: p.y + (s.y - p.y) * t,
-      z: p.z + (s.z - p.z) * t,
-      yaw: lerpAngle(p.yaw, s.yaw, t),
-      pitch: p.pitch + (s.pitch - p.pitch) * t,
-      roll: p.roll + (s.roll - p.roll) * t,
-      turretYaw: lerpAngle(p.turretYaw, s.turretYaw, t),
-      gunPitch: p.gunPitch + (s.gunPitch - p.gunPitch) * t,
-      speed: p.speed + (s.speed - p.speed) * t,
-    };
-  });
-}
-
-function interpolateShells(a: SimSnapshot, b: SimSnapshot, t: number): ShellState[] {
-  const before = new Map(a.shells.map((s) => [s.id, s]));
-  return b.shells.map((s) => {
-    const p = before.get(s.id);
-    if (!p) return s;
-    return { id: s.id, x: p.x + (s.x - p.x) * t, y: p.y + (s.y - p.y) * t, z: p.z + (s.z - p.z) * t };
-  });
+  return world.raycast(tip, ray, 1, playerId)?.point ?? { x: tip.x + ray.x, y: tip.y + ray.y, z: tip.z + ray.z };
 }
 
 main().catch((err) => {
   console.error(err);
-  document.getElementById('hud')!.textContent = `Failed to start: ${err}`;
+  document.getElementById('hud')!.textContent = `Failed to start: ${err instanceof Error ? err.message : err}`;
 });

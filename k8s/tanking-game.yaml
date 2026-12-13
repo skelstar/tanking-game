@@ -1,0 +1,81 @@
+# Tanking game on Kubernetes: a namespace, a single-replica Deployment, a Service and an Ingress.
+#   kubectl apply -f k8s/tanking-game.yaml
+# Before applying, edit the two places marked CHANGE ME: the image and the hostname.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tanking
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tanking-game
+  namespace: tanking
+  labels: { app: tanking-game }
+spec:
+  # Exactly one replica: the game state lives in this process's memory. Two replicas would be two separate games.
+  replicas: 1
+  # Recreate: stop the old pod before starting the new one, so there's never two games at once.
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: tanking-game }
+  template:
+    metadata:
+      labels: { app: tanking-game }
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: game
+          image: ghcr.io/skelstar/tanking-game:latest # CHANGE ME if you use another registry or a local image
+          imagePullPolicy: Always
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            - { name: SEED, value: "1234" }
+            # - { name: LAG_MS, value: "0" }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tanking-game
+  namespace: tanking
+spec:
+  selector: { app: tanking-game }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+# Ingress for k3s's built-in Traefik, which passes WebSockets through with no extra settings.
+# Skip this part if you expose the Service with a Cloudflare Tunnel instead (see the README).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tanking-game
+  namespace: tanking
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: tanks.tatooine.lan # CHANGE ME
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: tanking-game, port: { name: http } }
