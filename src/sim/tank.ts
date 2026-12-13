@@ -27,6 +27,17 @@ export interface TankSpec {
   maxSlopeDeg: number;
   /** Fraction of top speed lost when climbing at maxSlopeDeg. It scales linearly with grade. */
   climbSlowdown: number;
+
+  // Gun and armour.
+  maxHp: number;
+  gunElevationRate: number; // rad/s
+  gunMinElevation: number; // radians relative to the hull (negative means depression)
+  gunMaxElevation: number;
+  muzzleSpeed: number; // m/s
+  reloadTime: number; // seconds
+  directDamage: number; // extra damage to a tank hit directly, on top of the full splash damage
+  splashDamage: number; // damage at the centre of the explosion, falling off linearly to 0 at splashRadius
+  splashRadius: number; // metres
 }
 
 export const MEDIUM_TANK: TankSpec = {
@@ -39,7 +50,28 @@ export const MEDIUM_TANK: TankSpec = {
   turretTurnRate: 1.6,
   maxSlopeDeg: 35,
   climbSlowdown: 0.6,
+
+  maxHp: 100,
+  gunElevationRate: 0.6,
+  gunMinElevation: (-8 * Math.PI) / 180,
+  gunMaxElevation: (20 * Math.PI) / 180,
+  muzzleSpeed: 100,
+  reloadTime: 2.5,
+  directDamage: 25,
+  splashDamage: 15,
+  splashRadius: 6,
 };
+
+/**
+ * Gun geometry, shared with the renderer so shells leave the visible barrel.
+ * The gun pivots GUN_PIVOT_Y above the hull centre and GUN_PIVOT_Z ahead of the turret centre.
+ */
+export const GUN_PIVOT_Y = 0.95;
+export const GUN_PIVOT_Z = 0.6;
+export const BARREL_LENGTH = 3.6;
+
+/** Seconds a destroyed tank stays a wreck before it respawns at its spawn point. */
+export const RESPAWN_DELAY = 10;
 
 /** Speed a tank slides downhill when it stands on a slope steeper than maxSlopeDeg, in m/s. */
 const STEEP_SLIDE_SPEED = 3;
@@ -57,16 +89,29 @@ export interface TankState {
   roll: number;
   /** Turret yaw relative to the hull. */
   turretYaw: number;
+  /** Gun elevation relative to the hull (radians, positive is up). */
+  gunPitch: number;
   /** Signed forward speed, m/s. */
   speed: number;
+  hp: number;
+  alive: boolean;
+  /** Seconds until the gun can fire again (0 means loaded). */
+  reload: number;
 }
 
 export class Tank {
   speed = 0;
   yaw: number;
   turretYaw = 0;
+  gunPitch = 0;
   pitch = 0;
   roll = 0;
+  hp: number;
+  alive = true;
+  reload = 0;
+  /** Counts down while destroyed. The tank respawns at 0. */
+  respawnTimer = 0;
+  private readonly spawn: { x: number; z: number; yaw: number };
   private readonly tanMaxSlope: number;
   readonly body: RAPIER_NS.RigidBody;
   readonly collider: RAPIER_NS.Collider;
@@ -82,6 +127,8 @@ export class Tank {
     yaw: number,
   ) {
     this.yaw = yaw;
+    this.hp = spec.maxHp;
+    this.spawn = { x, z, yaw };
     this.tanMaxSlope = Math.tan((spec.maxSlopeDeg * Math.PI) / 180);
     const h = spec.halfExtents;
     const pose = this.groundPose(x, z, yaw);
@@ -103,10 +150,14 @@ export class Tank {
     );
   }
 
-  /** Advance one tick. Call this before world.step(). */
-  step(input: TankInput, controller: RAPIER_NS.KinematicCharacterController): void {
+  /**
+   * Advance one tick. Call this before world.step().
+   * Returns true if the tank fires this tick. The Sim spawns the shell from muzzle().
+   */
+  step(input: TankInput, controller: RAPIER_NS.KinematicCharacterController): boolean {
     const s = this.spec;
     const p = this.body.translation();
+    if (!this.alive) return false; // wrecks don't move. The Sim handles respawning.
 
     // Surface under the tank: scales top speed, acceleration, braking and turning.
     const surface = MATERIAL_PROPS[materialAt(this.terrain, p.x, p.z)];
@@ -134,6 +185,15 @@ export class Tank {
     const diff = wrapAngle(desiredRel - this.turretYaw);
     const maxStep = s.turretTurnRate * DT;
     this.turretYaw = wrapAngle(this.turretYaw + Math.max(-maxStep, Math.min(maxStep, diff)));
+
+    // Gun: elevate toward the world aim pitch, corrected for the hull's tilt along the turret direction.
+    const desiredElev = clamp(input.aimPitch - this.hullSlopeAlongTurret(), s.gunMinElevation, s.gunMaxElevation);
+    this.gunPitch = approach(this.gunPitch, desiredElev, s.gunElevationRate * DT);
+
+    // Fire when loaded.
+    this.reload = Math.max(0, this.reload - DT);
+    const fire = input.fire && this.reload === 0;
+    if (fire) this.reload = s.reloadTime;
 
     // Desired horizontal movement: driving, plus sliding downhill on slopes that are too steep.
     const fx = Math.sin(this.yaw), fz = Math.cos(this.yaw);
@@ -169,6 +229,54 @@ export class Tank {
     this.roll = pose.roll;
     this.body.setNextKinematicTranslation({ x: nx, y: pose.y, z: nz });
     this.body.setNextKinematicRotation(yawQuat(this.yaw));
+    return fire;
+  }
+
+  /** How much the tilted hull raises the gun at the current turret angle (small-angle approximation). */
+  private hullSlopeAlongTurret(): number {
+    return this.pitch * Math.cos(this.turretYaw) + this.roll * Math.sin(this.turretYaw);
+  }
+
+  /** The gun pivot, the muzzle tip and the unit firing direction, in world space. */
+  muzzle() {
+    const p = this.body.translation();
+    const worldYaw = this.yaw + this.turretYaw;
+    const elev = this.gunPitch + this.hullSlopeAlongTurret();
+    const fx = Math.sin(worldYaw), fz = Math.cos(worldYaw);
+    const ce = Math.cos(elev);
+    const dir = { x: fx * ce, y: Math.sin(elev), z: fz * ce };
+    // Hull tilt is ignored for the pivot offset. It moves the pivot by a few centimetres at most.
+    const pivot = { x: p.x + fx * GUN_PIVOT_Z, y: p.y + GUN_PIVOT_Y, z: p.z + fz * GUN_PIVOT_Z };
+    const tip = { x: pivot.x + dir.x * BARREL_LENGTH, y: pivot.y + dir.y * BARREL_LENGTH, z: pivot.z + dir.z * BARREL_LENGTH };
+    return { pivot, tip, dir };
+  }
+
+  /** Apply damage. Returns true if this destroyed the tank. */
+  damage(amount: number): boolean {
+    if (!this.alive) return false;
+    this.hp = Math.max(0, this.hp - amount);
+    if (this.hp > 0) return false;
+    this.alive = false;
+    this.speed = 0;
+    this.respawnTimer = RESPAWN_DELAY;
+    return true;
+  }
+
+  /** Bring a destroyed tank back at its spawn point with full health. */
+  respawn(): void {
+    const { x, z, yaw } = this.spawn;
+    this.yaw = yaw;
+    this.turretYaw = 0;
+    this.gunPitch = 0;
+    this.speed = 0;
+    this.reload = 0;
+    this.hp = this.spec.maxHp;
+    this.alive = true;
+    const pose = this.groundPose(x, z, yaw);
+    this.pitch = pose.pitch;
+    this.roll = pose.roll;
+    this.body.setTranslation({ x, y: pose.y, z }, true);
+    this.body.setRotation(yawQuat(yaw), true);
   }
 
   /** Hull height, pitch and roll, from terrain samples at the hull's front, back, left and right. */
@@ -206,7 +314,8 @@ export class Tank {
     return {
       id: this.id, x: p.x, y: p.y, z: p.z,
       yaw: this.yaw, pitch: this.pitch, roll: this.roll,
-      turretYaw: this.turretYaw, speed: this.speed,
+      turretYaw: this.turretYaw, gunPitch: this.gunPitch, speed: this.speed,
+      hp: this.hp, alive: this.alive, reload: this.reload,
     };
   }
 }

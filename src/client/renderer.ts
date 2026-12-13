@@ -2,10 +2,14 @@ import * as THREE from 'three';
 import type { MapDef } from '../sim/map';
 import { gradientAt, heightAt, type Terrain } from '../sim/terrain';
 import { Material } from '../sim/materials';
-import type { TankState } from '../sim/tank';
+import { BARREL_LENGTH, GUN_PIVOT_Y, GUN_PIVOT_Z, MEDIUM_TANK, type TankState } from '../sim/tank';
+import type { ShellState, SimEvent } from '../sim/world';
+import { Effects } from './effects';
 
 const CAM_DISTANCE = 14;
-const CAM_LOOK_HEIGHT = 2.2;
+/** The camera looks at a point this far above the tank, so the crosshair sits above the hull and can aim far. */
+const CAM_LOOK_HEIGHT = 3.2;
+const WRECK_SMOKE_INTERVAL = 0.35; // seconds between smoke puffs from each wreck
 
 export class GameRenderer {
   readonly renderer: THREE.WebGLRenderer;
@@ -13,10 +17,16 @@ export class GameRenderer {
   readonly camera = new THREE.PerspectiveCamera(65, 1, 0.1, 1000);
   private readonly sun: THREE.DirectionalLight;
   private readonly tankMeshes = new Map<number, TankMesh>();
+  private readonly shellMeshes = new Map<number, THREE.Mesh>();
+  private readonly shellGeo = new THREE.SphereGeometry(0.22, 8, 6);
+  private readonly shellMat = new THREE.MeshBasicMaterial({ color: 0xffe08a });
+  private readonly effects: Effects;
   private readonly terrain: Terrain;
+  private lastStates = new Map<number, TankState>();
 
   constructor(container: HTMLElement, map: MapDef) {
     this.terrain = map.terrain;
+    this.effects = new Effects(this.scene);
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
@@ -96,25 +106,63 @@ export class GameRenderer {
     }
   }
 
-  /** Render one frame. `tanks` are interpolated states. The camera orbits `followId`. */
-  render(tanks: TankState[], followId: number, camYaw: number, camPitch: number): void {
+  /** Spawn effects for sim events (call with every event from the ticks run since the last frame). */
+  handleEvents(events: SimEvent[]): void {
+    for (const e of events) {
+      if (e.type === 'fire') this.effects.muzzleFlash(new THREE.Vector3(e.x, e.y, e.z));
+      else if (e.type === 'explode') this.effects.explosion(new THREE.Vector3(e.x, e.y, e.z), e.directHitTankId !== null);
+      else if (e.type === 'destroyed') {
+        const t = this.lastStates.get(e.tankId);
+        if (t) this.effects.destroyed(new THREE.Vector3(t.x, t.y + 0.8, t.z));
+      }
+    }
+  }
+
+  /**
+   * Render one frame. `tanks` and `shells` are interpolated states. The camera orbits `followId`.
+   * `dt` is the real frame time, used only for effects.
+   */
+  render(tanks: TankState[], shells: ShellState[], followId: number, camYaw: number, camPitch: number, dt: number): void {
     const seen = new Set<number>();
     for (const t of tanks) {
       seen.add(t.id);
       let mesh = this.tankMeshes.get(t.id);
       if (!mesh) {
-        mesh = new TankMesh(t.id === followId ? 0x4f7a3a : 0x8a5a3a);
+        mesh = new TankMesh(t.id === followId ? 0x4f7a3a : 0x8a5a3a, t.id !== followId);
         this.tankMeshes.set(t.id, mesh);
-        this.scene.add(mesh.root);
+        this.scene.add(mesh.root, mesh.hpBar);
       }
       mesh.update(t);
+      if (!t.alive && mesh.tickSmoke(dt)) this.effects.smokePuff(new THREE.Vector3(t.x, t.y + 1.2, t.z));
+      this.lastStates.set(t.id, t);
     }
     for (const [id, mesh] of this.tankMeshes) {
       if (!seen.has(id)) {
-        this.scene.remove(mesh.root);
+        this.scene.remove(mesh.root, mesh.hpBar);
         this.tankMeshes.delete(id);
       }
     }
+
+    // Shells: create, move and remove meshes to match the snapshot.
+    const live = new Set<number>();
+    for (const sh of shells) {
+      live.add(sh.id);
+      let m = this.shellMeshes.get(sh.id);
+      if (!m) {
+        m = new THREE.Mesh(this.shellGeo, this.shellMat);
+        this.shellMeshes.set(sh.id, m);
+        this.scene.add(m);
+      }
+      m.position.set(sh.x, sh.y, sh.z);
+    }
+    for (const [id, m] of this.shellMeshes) {
+      if (!live.has(id)) {
+        this.scene.remove(m);
+        this.shellMeshes.delete(id);
+      }
+    }
+
+    this.effects.update(dt);
 
     const target = tanks.find((t) => t.id === followId);
     if (target) {
@@ -138,16 +186,33 @@ export class GameRenderer {
 
     this.renderer.render(this.scene, this.camera);
   }
+
+  /** Project a world point to CSS pixels, or null if it's behind the camera. */
+  toScreen(p: { x: number; y: number; z: number }): { x: number; y: number } | null {
+    const v = new THREE.Vector3(p.x, p.y, p.z).project(this.camera);
+    if (v.z > 1) return null;
+    return { x: ((v.x + 1) / 2) * window.innerWidth, y: ((1 - v.y) / 2) * window.innerHeight };
+  }
 }
 
 class TankMesh {
   readonly root = new THREE.Group();
+  /** Health bar, added to the scene separately so it doesn't tilt with the hull. */
+  readonly hpBar = new THREE.Group();
   /** Pitch and roll are applied after yaw, so the hull tilts with the ground in its own frame. */
   private readonly tilt = new THREE.Group();
   private readonly turret = new THREE.Group();
+  private readonly gun = new THREE.Group();
+  private readonly bodyMat: THREE.MeshLambertMaterial;
+  private readonly color: THREE.Color;
+  private readonly hpFill: THREE.Sprite;
+  private wasAlive = true;
+  private smokeTimer = 0;
 
-  constructor(color: number) {
-    const body = new THREE.MeshLambertMaterial({ color });
+  constructor(color: number, showHpBar: boolean) {
+    this.color = new THREE.Color(color);
+    this.bodyMat = new THREE.MeshLambertMaterial({ color });
+    const body = this.bodyMat;
     const dark = new THREE.MeshLambertMaterial({ color: 0x2b2b2b });
 
     // The root sits at the collider centre (hull centre). Hull half extents are 1.6 x 0.6 x 3.0.
@@ -162,19 +227,34 @@ class TankMesh {
     const trackR = trackL.clone();
     trackR.position.x = -1.35;
 
+    // Turret ring sits 0.55 above the hull centre. The gun pivot matches the sim's GUN_PIVOT_Y and GUN_PIVOT_Z.
+    const turretY = 0.55;
     const turretBase = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 1.15, 0.7, 10), body);
     turretBase.position.y = 0.35;
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, 3.6, 8), dark);
+    const mantlet = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.45, 0.5), body);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, BARREL_LENGTH, 8), dark);
     barrel.rotation.x = Math.PI / 2;
-    barrel.position.set(0, 0.4, 2.5);
-    this.turret.add(turretBase, barrel);
-    this.turret.position.y = 0.55;
+    barrel.position.z = BARREL_LENGTH / 2;
+    this.gun.add(mantlet, barrel);
+    this.gun.position.set(0, GUN_PIVOT_Y - turretY, GUN_PIVOT_Z);
+    this.turret.add(turretBase, this.gun);
+    this.turret.position.y = turretY;
 
     this.tilt.add(hull, glacis, trackL, trackR, this.turret);
     this.root.add(this.tilt);
     this.root.traverse((o) => {
       if (o instanceof THREE.Mesh) o.castShadow = o.receiveShadow = true;
     });
+
+    // Health bar: a dark background with a green fill, sized in screen space.
+    const W = 0.07, H = 0.009;
+    const bg = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0x1a1a1a, sizeAttenuation: false, depthWrite: false }));
+    bg.scale.set(W, H, 1);
+    this.hpFill = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0x6ee05a, sizeAttenuation: false, depthWrite: false }));
+    this.hpFill.scale.set(W, H * 0.7, 1);
+    this.hpFill.renderOrder = 1;
+    this.hpBar.add(bg, this.hpFill);
+    this.hpBar.visible = showHpBar;
   }
 
   update(s: TankState): void {
@@ -183,6 +263,33 @@ class TankMesh {
     // Three.js: +X rotation dips +Z (the nose) down, and +Z rotation lifts +X (the left side).
     this.tilt.rotation.set(-s.pitch, 0, s.roll, 'YXZ');
     this.turret.rotation.y = s.turretYaw;
+    this.gun.rotation.x = -s.gunPitch;
+
+    if (s.alive !== this.wasAlive) {
+      this.wasAlive = s.alive;
+      // Wrecks: scorched hull, with the turret knocked askew.
+      this.bodyMat.color.copy(s.alive ? this.color : new THREE.Color(0x2a2724));
+      this.turret.rotation.z = s.alive ? 0 : 0.25;
+      this.turret.position.x = s.alive ? 0 : 0.3;
+    }
+
+    // Health bar above the tank. The fill shrinks from the right: a sprite's centre can be moved to anchor its left edge.
+    const frac = s.hp / MEDIUM_TANK.maxHp;
+    this.hpBar.position.set(s.x, s.y + 3.2, s.z);
+    this.hpBar.children[0].visible = this.hpFill.visible = s.alive;
+    if (frac > 0) {
+      this.hpFill.scale.x = 0.07 * frac;
+      this.hpFill.center.set(0.5 / frac, 0.5);
+      (this.hpFill.material as THREE.SpriteMaterial).color.setHex(frac > 0.5 ? 0x6ee05a : frac > 0.25 ? 0xf0c040 : 0xe0503a);
+    }
+  }
+
+  /** For wrecks: returns true when it's time to emit another smoke puff. */
+  tickSmoke(dt: number): boolean {
+    this.smokeTimer -= dt;
+    if (this.smokeTimer > 0) return false;
+    this.smokeTimer = WRECK_SMOKE_INTERVAL;
+    return true;
   }
 }
 
